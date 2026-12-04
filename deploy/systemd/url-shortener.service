@@ -1,0 +1,79 @@
+# systemd unit for the url-shortener service.
+#
+# Install path: /etc/systemd/system/url-shortener.service
+# Binary path:  /opt/url-shortener/url_shortener  (symlink → releases/<version>/url_shortener)
+#
+# This file is a TEMPLATE. scripts/ci/deploy.sh substitutes the ${...}
+# placeholders below per-environment and writes the rendered file onto
+# the host. Do NOT install this file as-is.
+#
+# Placeholders:
+#   ${AWS_REGION}       e.g. ap-southeast-3
+#   ${SM_SECRET_NAME}   e.g. urlshortener-secretsmanager-prod
+#                       (derived from $BITBUCKET_DEPLOYMENT_ENVIRONMENT)
+
+[Unit]
+Description=URL Shortener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=url-shortener
+Group=url-shortener
+WorkingDirectory=/opt/url-shortener
+ExecStart=/opt/url-shortener/url_shortener
+
+# Restart policy — match Go's graceful shutdown behaviour in cmd/server/main.go
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+KillMode=mixed
+SuccessExitStatus=143
+
+# Required by config.LoadFromSecretsManager() at startup.
+Environment=AWS_REGION=${AWS_REGION}
+Environment=SM_SECRET_NAME=${SM_SECRET_NAME}
+
+# Tracing — read by internal/tracing.Init at startup.
+# Hardcoded here (not in Secrets Manager) because these are non-secret
+# operational knobs: the endpoint is the local Alloy OTLP receiver and the
+# sampler arg is a numeric ratio. Keeping non-secrets out of Secrets Manager
+# shrinks its blast radius and makes the values grep-able in git.
+#
+# OTEL_TRACES_SAMPLER_ARG is read directly by internal/tracing/tracing.go.
+# OTEL_TRACES_SAMPLER is the standard SDK env var for sampler selection; set
+# it to parentbased_traceidratio so any OTel-aware library that reads the
+# SDK env vars directly also honours the configured ratio.
+Environment=OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+Environment=OTEL_TRACES_SAMPLER=parentbased_traceidratio
+Environment=OTEL_TRACES_SAMPLER_ARG=1.0
+
+# ─── Hardening ───────────────────────────────────────────────────────────────
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+# ─── Logging ─────────────────────────────────────────────────────────────────
+# App writes logs to stdout via internal/logger (zerolog ConsoleWriter); journald
+# captures them, and Grafana Alloy ships them on to Loki.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=url-shortener
+
+# ─── Resource limits ─────────────────────────────────────────────────────────
+# HTTP + Redis + Postgres + RabbitMQ + S3 connections add up quickly.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

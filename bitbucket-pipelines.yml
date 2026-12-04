@@ -1,0 +1,399 @@
+# CI/CD pipeline for url_shortener.
+# Reference: docs/P1-BASELINE.md, .golangci.yml, commitlint.config.js
+
+image: golang:1.25
+
+definitions:
+  caches:
+    gomod: ~/go/pkg/mod
+    gobin: ~/go/bin
+    gobuild: ~/.cache/go-build
+    golangci: ~/.cache/golangci-lint
+
+  services:
+    # Override Bitbucket's default Docker service memory (1 GB). Set close to
+    # the size: 2x ceiling so the testcontainers stack (Postgres + Redis +
+    # RabbitMQ + MinIO) has headroom without spilling into OOM-kill.
+    docker:
+      memory: 6144
+
+  steps:
+    # ─────────────────────────────────────────────────
+    # Stage 1: Lint (gofmt + golangci-lint)
+    # ─────────────────────────────────────────────────
+    - step: &lint
+        name: Lint
+        runs-on: [self.hosted, linux]
+        size: 2x
+        caches:
+          - gomod
+          - gobin
+          - gobuild
+          - golangci
+        script:
+          - go version
+          - export PATH="$(go env GOPATH)/bin:$PATH"
+          # Build golangci-lint from source on cache miss only. The binary is
+          # cached in ~/go/bin (gobin cache) so subsequent runs skip the
+          # multi-minute compile.
+          #
+          # Source build is required because prebuilt v1.64.8 binaries
+          # (install.sh) ship with Go 1.24 and refuse to run against go.mod
+          # 1.25. v1.64.8 = last v1 tag before the v2.x rewrite (compatible
+          # with our .golangci.yml format).
+          - |
+            if ! command -v golangci-lint >/dev/null 2>&1; then
+              echo "golangci-lint not in cache; building from source"
+              go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
+            else
+              echo "golangci-lint restored from cache: $(command -v golangci-lint)"
+            fi
+          - golangci-lint version
+          # gofmt -l = list files with formatting issues. Empty = clean.
+          - test -z "$(gofmt -l .)" || (echo "gofmt issues:" && gofmt -l . && exit 1)
+          - golangci-lint run ./... --timeout=5m
+
+    # ─────────────────────────────────────────────────
+    # Stage 2a: Unit tests (race + fast feedback, no Docker)
+    # Runs on every PR and on main. Sonar consumes coverage-unit.out when
+    # the integration-test step did not run (i.e. on PRs).
+    # ─────────────────────────────────────────────────
+    - step: &test
+        name: Unit tests
+        runs-on: [self.hosted, linux]
+        caches:
+          - gomod
+          - gobuild
+        script:
+          - go version
+          - go mod download
+          # -race        = detect data races
+          # -covermode=atomic = required when -race is on
+          # Integration tests are excluded here (build tag); the dedicated
+          # integration-test step runs on main and produces the canonical
+          # coverage.out that the gate and Sonar prefer.
+          # -coverpkg=./internal/... credits cross-package coverage so handler
+          # tests register the service/cache/repo lines they exercise; without
+          # it each test only covers its own package and Sonar sees an
+          # artificially low %.
+          - go test ./... -race -coverpkg=./internal/... -coverprofile=coverage-unit.out -covermode=atomic
+          - go tool cover -func=coverage-unit.out | tail -5
+        artifacts:
+          - coverage-unit.out
+
+    # ─────────────────────────────────────────────────
+    # Stage 2b: Integration tests (testcontainers + coverage gate)
+    # Runs on main (post-merge) and on demand via the `integration-tests`
+    # custom pipeline. Skipped on PRs to keep PR turnaround fast — unit
+    # tests still run there.
+    #
+    # Requires Docker-in-Docker (the `docker` service). size: 2x gives the
+    # step 8 GB so testcontainers can start Postgres + Redis + RabbitMQ +
+    # MinIO concurrently without OOM.
+    #
+    # The produced coverage.out includes unit-test coverage too because
+    # regular _test.go files compile regardless of build tags.
+    # ─────────────────────────────────────────────────
+    - step: &integration-test
+        name: Integration tests
+        runs-on: [self.hosted, linux]
+        size: 2x
+        services:
+          - docker
+        caches:
+          - gomod
+          - gobuild
+        script:
+          - go version
+          - go mod download
+          # Disable Ryuk (the testcontainers reaper sidecar). Ryuk wants to
+          # bind a port and have the Go client reach it back; in Bitbucket's
+          # restricted Docker-in-Docker the back-connection fails, the reaper
+          # container is killed, and every dependent container fails to start
+          # with `unexpected container status "removing"`. CI runs on a
+          # throwaway VM so reaper-based cleanup is unnecessary here.
+          - export TESTCONTAINERS_RYUK_DISABLED=true
+          - >
+            go test -tags=integration -race -timeout=15m
+            -coverprofile=coverage.out -covermode=atomic ./internal/...
+          - go tool cover -func=coverage.out | tail -5
+          - chmod +x scripts/ci/coverage-gate.sh
+          - ./scripts/ci/coverage-gate.sh coverage.out 75
+        artifacts:
+          - coverage.out
+
+    # ─────────────────────────────────────────────────
+    # Stage 3: SonarQube Analysis + Quality Gate enforcement
+    #
+    # `-Dsonar.qualitygate.wait=true` makes sonar-scanner block until the
+    # server has computed the Quality Gate result for this analysis, then
+    # exit non-zero if the gate failed. That turns the gate into a hard
+    # CI failure rather than a passive dashboard signal.
+    #
+    # Default wait timeout is 300s (`sonar.qualitygate.timeout`). Bumped
+    # to 600s here because the first analysis after a coverage change can
+    # take a while if Sonar is busy.
+    # ─────────────────────────────────────────────────
+    - step: &sonar
+        name: SonarQube Analysis
+        runs-on: [self.hosted, linux]
+        # Pre-baked image with sonar-scanner CLI, JRE, and keytool already
+        # installed. Drops the ~1 min of apt-get + wget + unzip we used to do
+        # on every run.
+        image: sonarsource/sonar-scanner-cli:11
+        script:
+          # Build a one-cert truststore and hand it to the scanner via
+          # SONAR_SCANNER_OPTS. Scanner only needs to trust the internal
+          # SonarQube TLS, so a single-CA store is sufficient.
+          - |
+            if [ -n "${SONAR_CA_CERT_B64:-}" ]; then
+              echo "$SONAR_CA_CERT_B64" | base64 -d > /tmp/sonar-ca.crt
+              keytool -importcert -trustcacerts -noprompt \
+                -keystore /tmp/sonar-truststore.jks -storepass changeit \
+                -alias sonar-ca -file /tmp/sonar-ca.crt
+              rm -f /tmp/sonar-ca.crt
+              export SONAR_SCANNER_OPTS="-Djavax.net.ssl.trustStore=/tmp/sonar-truststore.jks -Djavax.net.ssl.trustStorePassword=changeit"
+            else
+              echo "WARNING: SONAR_CA_CERT_B64 not set; skipping CA import"
+            fi
+          - sonar-scanner
+              -Dsonar.host.url=${SONAR_HOST_URL}
+              -Dsonar.token=${SONAR_TOKEN}
+              -Dsonar.qualitygate.wait=true
+              -Dsonar.qualitygate.timeout=600
+
+    # ─────────────────────────────────────────────────
+    # PR-only: Branch name check (enforce naming convention)
+    # Allowed: main OR feature/*, fix/*, chore/*, revert/*, ci/*, docs/*, test/*
+    # Reference: docs/CONVENTIONS.md §1
+    # ─────────────────────────────────────────────────
+    - step: &branch-name-check
+        name: Branch name check
+        runs-on: [self.hosted, linux]
+        image: alpine:3.20
+        script:
+          - apk add --no-cache bash >/dev/null
+          - |
+            BRANCH="${BITBUCKET_BRANCH:-$BITBUCKET_PR_DESTINATION_BRANCH}"
+            echo "Checking branch: $BRANCH"
+            if echo "$BRANCH" | grep -Eq '^(main|(feature|fix|chore|revert|ci|docs|test)/.+)$'; then
+              echo "OK: branch name follows convention"
+            else
+              echo "ERROR: branch name '$BRANCH' violates convention"
+              echo "Allowed: main OR feature/*, fix/*, chore/*, revert/*, ci/*, docs/*, test/*"
+              exit 1
+            fi
+
+    # ─────────────────────────────────────────────────
+    # PR-only: Commit lint (PR title via Bitbucket REST API)
+    # Reference: commitlint.config.js, docs/CONVENTIONS.md §2
+    # Setup: Repository settings > Pipelines > Repository variables
+    #        BITBUCKET_ACCESS_TOKEN (Secured) — scope: Pull requests:Read
+    # ─────────────────────────────────────────────────
+    - step: &commitlint
+        name: Commit lint (PR title)
+        runs-on: [self.hosted, linux]
+        image: node:20
+        script:
+          - apt-get update -qq && apt-get install -y -qq jq curl
+          - |
+            if [ -z "$BITBUCKET_ACCESS_TOKEN" ]; then
+              echo "ERROR: BITBUCKET_ACCESS_TOKEN not set in repo variables"
+              echo "Setup: Repository settings > Pipelines > Repository variables"
+              echo "       Add BITBUCKET_ACCESS_TOKEN (Secured) with scope: Pull requests:Read"
+              exit 1
+            fi
+          - 'echo "Workspace=$BITBUCKET_WORKSPACE Repo=$BITBUCKET_REPO_SLUG PR=$BITBUCKET_PR_ID"'
+          - |
+            HTTP_CODE=$(curl -sS -o /tmp/pr.json -w "%{http_code}" \
+              -u "x-token-auth:$BITBUCKET_ACCESS_TOKEN" \
+              "https://api.bitbucket.org/2.0/repositories/$BITBUCKET_WORKSPACE/$BITBUCKET_REPO_SLUG/pullrequests/$BITBUCKET_PR_ID")
+            echo "HTTP status: $HTTP_CODE"
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "ERROR: API call failed (status $HTTP_CODE). Check BITBUCKET_ACCESS_TOKEN scope (needs Pull requests:Read)."
+              cat /tmp/pr.json
+              exit 1
+            fi
+            TITLE=$(jq -r '.title // empty' /tmp/pr.json)
+            echo "Extracted title: [$TITLE]"
+            test -n "$TITLE" || (echo "ERROR: response had no .title field" && exit 1)
+            echo "$TITLE" > /tmp/title.txt
+          - npm install --no-save @commitlint/cli @commitlint/config-conventional
+          - npx commitlint < /tmp/title.txt
+
+    # ─────────────────────────────────────────────────
+    # Stage 4: Build (main only)
+    # ─────────────────────────────────────────────────
+    - step: &build
+        name: "Build binary"
+        runs-on: [self.hosted, linux]
+        caches:
+          - gomod
+          - gobuild
+        script:
+          - mkdir -p dist
+          - VERSION="${BITBUCKET_TAG:-${BITBUCKET_COMMIT:0:7}}"
+          - echo "$VERSION" > dist/VERSION
+          - go mod download
+          - >
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+            go build -trimpath -ldflags="-s -w
+            -X main.version=${VERSION}
+            -X main.commit=${BITBUCKET_COMMIT}
+            -X main.buildNumber=${BITBUCKET_BUILD_NUMBER}"
+            -o dist/url_shortener ./cmd/server
+          - (cd dist && sha256sum url_shortener > url_shortener.sha256)
+        artifacts:
+          - dist/url_shortener
+          - dist/url_shortener.sha256
+          - dist/VERSION
+
+    - step: &upload-s3
+        name: "Upload binary to S3"
+        runs-on: [self.hosted, linux]
+        image: amazon/aws-cli:2.15.0
+        script:
+          - VERSION="$(cat dist/VERSION)"
+          - S3_PREFIX="s3://${ARTIFACT_BUCKET}/url-shortener/${VERSION}"
+          - echo "Uploading to $S3_PREFIX"
+          - aws s3 cp dist/url_shortener        "${S3_PREFIX}/url_shortener"        --region "${AWS_REGION}" --no-progress
+          - aws s3 cp dist/url_shortener.sha256 "${S3_PREFIX}/url_shortener.sha256" --region "${AWS_REGION}" --no-progress
+          - aws s3 cp dist/VERSION              "${S3_PREFIX}/VERSION"              --region "${AWS_REGION}" --no-progress
+          # Maintain a "latest-main" pointer for main-branch builds only.
+          - |
+            if [ -z "${BITBUCKET_TAG:-}" ]; then
+              aws s3 cp dist/url_shortener "s3://${ARTIFACT_BUCKET}/url-shortener/latest-main/url_shortener" --region "${AWS_REGION}" --no-progress
+              aws s3 cp dist/VERSION       "s3://${ARTIFACT_BUCKET}/url-shortener/latest-main/VERSION"       --region "${AWS_REGION}" --no-progress
+            fi
+        artifacts:
+          - dist/VERSION
+          - dist/url_shortener.sha256
+
+    - step: &promote-artifact
+        name: "Promote artifact to tag"
+        runs-on: [self.hosted, linux]
+        image: amazon/aws-cli:2.15.0
+        script:
+          - SHA7="${BITBUCKET_COMMIT:0:7}"
+          - SRC="s3://${ARTIFACT_BUCKET}/url-shortener/${SHA7}"
+          - DST="s3://${ARTIFACT_BUCKET}/url-shortener/${BITBUCKET_TAG}"
+          - echo "Promoting ${SRC} → ${DST}"
+          - >
+            aws s3api head-object
+            --bucket "${ARTIFACT_BUCKET}"
+            --key "url-shortener/${SHA7}/url_shortener"
+            --region "${AWS_REGION}" >/dev/null
+            || { echo "ERROR: ${SRC}/url_shortener not in S3. Tag a commit that has been built on main." >&2; exit 2; }
+          - aws s3 cp "${SRC}/url_shortener"        "${DST}/url_shortener"        --region "${AWS_REGION}" --no-progress
+          - aws s3 cp "${SRC}/url_shortener.sha256" "${DST}/url_shortener.sha256" --region "${AWS_REGION}" --no-progress
+          - mkdir -p dist && echo "${BITBUCKET_TAG}" > dist/VERSION
+          - aws s3 cp dist/VERSION                  "${DST}/VERSION"              --region "${AWS_REGION}" --no-progress
+        artifacts:
+          - dist/VERSION
+
+    - step: &deploy-dev
+        name: "Deploy → dev"
+        runs-on: [self.hosted, linux]
+        deployment: dev
+        script:
+          - chmod +x scripts/ci/deploy.sh
+          - DEPLOY_VERSION="$(cat dist/VERSION)" ./scripts/ci/deploy.sh
+
+    - step: &deploy-staging
+        name: "Deploy → staging"
+        runs-on: [self.hosted, linux]
+        deployment: staging
+        script:
+          - chmod +x scripts/ci/deploy.sh
+          - DEPLOY_VERSION="$(cat dist/VERSION)" ./scripts/ci/deploy.sh
+
+    - step: &deploy-prod
+        name: "Deploy → prod"
+        runs-on: [self.hosted, linux]
+        deployment: prod
+        trigger: manual
+        script:
+          - chmod +x scripts/ci/deploy.sh
+          - DEPLOY_VERSION="$(cat dist/VERSION)" ./scripts/ci/deploy.sh
+
+    - step: &mark-stable
+        name: "Mark prod release as stable"
+        runs-on: [self.hosted, linux]
+        image: amazon/aws-cli:2.15.0
+        script:
+          - VERSION="$(cat dist/VERSION)"
+          - SRC="s3://${ARTIFACT_BUCKET}/url-shortener/${VERSION}"
+          - DST="s3://${ARTIFACT_BUCKET}/url-shortener/stable"
+          - echo "Marking ${VERSION} as stable"
+          - aws s3 cp "${SRC}/url_shortener"        "${DST}/url_shortener"        --region "${AWS_REGION}" --no-progress
+          - aws s3 cp "${SRC}/url_shortener.sha256" "${DST}/url_shortener.sha256" --region "${AWS_REGION}" --no-progress
+          - aws s3 cp "${SRC}/VERSION"              "${DST}/VERSION"              --region "${AWS_REGION}" --no-progress
+
+    - step: &rollback-staging
+        name: "Rollback → staging"
+        runs-on: [self.hosted, linux]
+        deployment: staging
+        script:
+          - 'echo "Rolling staging back to ${ROLLBACK_VERSION:?ROLLBACK_VERSION is required}"'
+          - chmod +x scripts/ci/deploy.sh
+          - DEPLOY_VERSION="$ROLLBACK_VERSION" ./scripts/ci/deploy.sh
+
+    - step: &rollback-prod
+        name: "Rollback → prod"
+        runs-on: [self.hosted, linux]
+        deployment: prod
+        script:
+          - 'echo "Rolling prod back to ${ROLLBACK_VERSION:?ROLLBACK_VERSION is required}"'
+          - chmod +x scripts/ci/deploy.sh
+          - DEPLOY_VERSION="$ROLLBACK_VERSION" ./scripts/ci/deploy.sh
+
+# ─────────────────────────────────────────────────────
+# Triggers
+# ─────────────────────────────────────────────────────
+pipelines:
+  pull-requests:
+    '**':
+      - step: *branch-name-check
+      - parallel:
+          - step: *lint
+          - step: *test
+      - step: *sonar
+
+  branches:
+    main:
+      - parallel:
+          - step: *lint
+          - step: *test
+          - step: *integration-test
+      - step: *sonar
+      - step: *build
+      - step: *upload-s3
+      - step: *deploy-dev
+      - step: *deploy-staging
+
+  tags:
+    'v*.*.*':
+      - step: *promote-artifact
+      - step: *deploy-prod
+      - step: *mark-stable
+
+  custom:
+    # Manual / scheduled run of the integration test suite. Wire this up in
+    # the Bitbucket UI (Repository settings → Pipelines → Schedules) to run
+    # nightly so flakiness or external-service drift is caught off-hours.
+    integration-tests:
+      - step: *integration-test
+
+    rollback-staging:
+      - variables:
+          - name: ROLLBACK_VERSION
+            default: "0000000"
+            description: "S3 version key to roll staging back to — short commit SHA, e.g. abc1234"
+      - step: *rollback-staging
+
+    rollback-prod:
+      - variables:
+          - name: ROLLBACK_VERSION
+            default: "v0.0.0"
+            description: "Semver tag to roll prod back to, e.g. v1.3.7"
+      - step: *rollback-prod
